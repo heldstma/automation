@@ -1,0 +1,506 @@
+# ============================================================
+# Omnissa Horizon - Last Login and Desktop Pool Usage Report
+# Version 1.1
+# Created 12/30/2026 - Matt Heldstab
+# Domains: DOM1, DOM2, DOM3
+# Reporting period: Last 30 days - Editable with $daysBack
+#
+# BROKER_USERLOGGEDIN = Successful Horizon authentication
+# AGENT_CONNECTED     = New desktop session
+#
+# Consolidates pools that are mirrored for patching transition
+# Pool normalization:
+# POOL1-A -> POOL1
+# POOL1-B -> POOL1
+#
+# Output:
+# C:\Temp\Horizon_LastLogins.csv
+# ============================================================
+
+$ErrorActionPreference = "Stop"
+
+# ------------------------------------------------------------
+# Configuration
+# ------------------------------------------------------------
+
+$connectionServer = "https://connsvr.horizon.domain.local"
+$domain = "horizon.domain.local"
+
+$daysBack = 30
+$pageSize = 500
+
+$outputFile = "C:\Temp\Horizon_LastLogins.csv"
+
+$allowedDomains = @("DOM1", "DOM2", "DOM3")
+
+# ------------------------------------------------------------
+# Reporting period
+# ------------------------------------------------------------
+
+$endDate = Get-Date
+$startDate = $endDate.AddDays(-$daysBack)
+
+$startUnix = ([DateTimeOffset]$endDate.AddDays(-$daysBack)).ToUnixTimeMilliseconds()
+$endUnix = ([DateTimeOffset]$endDate).ToUnixTimeMilliseconds()
+
+# Create output directory
+$outputDirectory = Split-Path $outputFile -Parent
+
+if (-not (Test-Path $outputDirectory)) {
+    New-Item -Path $outputDirectory -ItemType Directory -Force |
+        Out-Null
+}
+
+Write-Host ""
+Write-Host "Omnissa Horizon - Login and Pool Usage Report" -ForegroundColor Cyan
+Write-Host "============================================="
+Write-Host "Start Date: $startDate"
+Write-Host "End Date:   $endDate"
+Write-Host ""
+
+
+# ============================================================
+# STEP 1 - Validate existing token
+# ============================================================
+
+Write-Host "Testing for valid token..."
+
+$tokenValid = $false
+
+$existingToken = Get-Variable -Name token -ErrorAction SilentlyContinue
+
+if ($null -ne $existingToken) {
+
+    if (-not [string]::IsNullOrWhiteSpace([string]$existingToken.Value)) {
+
+        $token = [string]$existingToken.Value
+
+        try {
+
+            $null = Invoke-RestMethod `
+                -Method Get `
+                -Uri "$connectionServer/rest/monitor/connection-servers" `
+                -Headers @{
+                    Authorization = "Bearer $token"
+                    Accept        = "application/json"
+                }
+
+            $tokenValid = $true
+
+            Write-Host "Existing token is valid." -ForegroundColor Green
+
+        }
+        catch {
+
+            Write-Host "Token validation failed. Re-authentication required." `
+                -ForegroundColor Yellow
+
+        }
+
+    }
+
+}
+
+
+# ============================================================
+# STEP 2 - Authenticate if necessary
+# ============================================================
+
+if (-not $tokenValid) {
+
+    $creds = Get-Credential -Message "Enter Horizon admin credentials"
+
+    if ($null -eq $creds) {
+        throw "Authentication cancelled."
+    }
+
+    $username = $creds.UserName
+    $password = $creds.GetNetworkCredential().Password
+
+    # Support DOMAIN\username
+    if ($username -match '\\') {
+
+        $domain, $username = $username -split '\\', 2
+
+    }
+
+    # Horizon API password format
+    $passwordArray = @(
+        $password.ToCharArray() | ForEach-Object {
+            [string]$_
+        }
+    )
+
+    $body = @{
+        username = $username
+        password = $passwordArray
+        domain   = $domain
+    } | ConvertTo-Json -Depth 5
+
+    try {
+
+        $response = Invoke-RestMethod `
+            -Method Post `
+            -Uri "$connectionServer/rest/login" `
+            -Body $body `
+            -ContentType "application/json"
+
+        $token = $response.access_token
+
+        if ([string]::IsNullOrWhiteSpace($token)) {
+            throw "Horizon did not return an access token."
+        }
+
+        Write-Host "Authentication successful." -ForegroundColor Green
+
+    }
+    finally {
+
+        Remove-Variable password, passwordArray, body `
+            -ErrorAction SilentlyContinue
+
+    }
+
+}
+
+
+# ============================================================
+# STEP 3 - Configure API request
+# ============================================================
+
+$headers = @{
+    Authorization = "Bearer $token"
+    Accept        = "application/json"
+}
+
+$apiEndpoint = "$connectionServer/rest/external/v2/audit-events"
+
+$page = 1
+
+$allEvents = [System.Collections.Generic.List[object]]::new()
+
+Write-Host ""
+Write-Host "Retrieving Horizon audit events..." -ForegroundColor Cyan
+
+
+# ============================================================
+# STEP 4 - Retrieve audit events
+# ============================================================
+
+while ($true) {
+
+    $uri = "$apiEndpoint" +
+           "?page=$page" +
+           "&size=$pageSize" +
+           "&sort_by=time" +
+           "&order_by=DESC"
+
+    Write-Host "Retrieving page $page..."
+
+    try {
+
+        $response = Invoke-RestMethod `
+            -Method Get `
+            -Uri $uri `
+            -Headers $headers
+
+    }
+    catch {
+
+        Write-Host "Failed retrieving page $page." -ForegroundColor Red
+        throw
+
+    }
+
+    $events = @($response | Where-Object { $null -ne $_ })
+
+    if ($events.Count -eq 0) {
+        break
+    }
+
+    $reachedCutoff = $false
+
+    foreach ($event in $events) {
+
+        if ($null -eq $event.time) {
+            continue
+        }
+
+        $eventTime = [long]$event.time
+
+        if ($eventTime -lt $startUnix) {
+
+            $reachedCutoff = $true
+            break
+
+        }
+
+        if ($eventTime -le $endUnix) {
+            $allEvents.Add($event)
+        }
+
+    }
+
+    Write-Host "Events collected so far: $($allEvents.Count)"
+
+    if ($reachedCutoff) {
+        break
+    }
+
+    if ($events.Count -lt $pageSize) {
+        break
+    }
+
+    $page++
+
+}
+
+Write-Host ""
+Write-Host "Total audit events retrieved: $($allEvents.Count)" `
+    -ForegroundColor Green
+
+
+# ============================================================
+# STEP 5 - Process authentication and desktop login events
+# ============================================================
+
+Write-Host ""
+Write-Host "Processing login events..." -ForegroundColor Cyan
+
+$loginEvents = @()
+$poolEvents = @()
+
+foreach ($event in $allEvents) {
+
+    # Only process relevant events
+    if ($event.type -notin @(
+        "BROKER_USERLOGGEDIN",
+        "AGENT_CONNECTED"
+    )) {
+        continue
+    }
+
+    $message = [string]$event.message
+
+    # Extract domain and username
+    if ($message -notmatch 'User\s+(DOM1|DOM2|DOM3)\\([^\s]+)\s+has') {
+        continue
+    }
+
+    $userDomain = $Matches[1].ToUpperInvariant()
+    $userName = $Matches[2]
+
+    if ($userDomain -notin $allowedDomains) {
+        continue
+    }
+
+    $eventDate = [DateTimeOffset]::FromUnixTimeMilliseconds(
+        [long]$event.time
+    ).LocalDateTime
+
+    # --------------------------------------------------------
+    # Successful Horizon authentication
+    # --------------------------------------------------------
+
+    if ($event.type -eq "BROKER_USERLOGGEDIN") {
+
+        if ($event.severity -ne "AUDIT_SUCCESS") {
+            continue
+        }
+
+        $loginEvents += [PSCustomObject]@{
+            Domain        = $userDomain
+            Username      = $userName
+            LoginDateTime = $eventDate
+            EventMessage  = $message
+        }
+
+    }
+
+    # --------------------------------------------------------
+    # New desktop session
+    # --------------------------------------------------------
+
+    elseif ($event.type -eq "AGENT_CONNECTED") {
+
+        $desktopPool = [string]$event.desktop_pool_name
+
+        if ([string]::IsNullOrWhiteSpace($desktopPool)) {
+            continue
+        }
+
+        # Combine pools ending in -A or -B
+        $normalizedPool = $desktopPool.Trim() -replace '(?i)-[AB]$', ''
+
+        $normalizedPool = $normalizedPool.ToUpperInvariant()
+
+        $poolEvents += [PSCustomObject]@{
+            Domain      = $userDomain
+            Username    = $userName
+            DesktopPool = $normalizedPool
+        }
+
+    }
+
+}
+
+Write-Host "Authentication events: $($loginEvents.Count)"
+Write-Host "Desktop login events: $($poolEvents.Count)"
+
+
+# ============================================================
+# STEP 6 - Find most recent authentication per user
+# ============================================================
+
+Write-Host ""
+Write-Host "Finding most recent authentication per user..."
+
+$latestLogins = @(
+    $loginEvents |
+        Sort-Object LoginDateTime -Descending |
+        Group-Object Domain, Username |
+        ForEach-Object {
+            $_.Group | Select-Object -First 1
+        }
+)
+
+Write-Host "Unique users: $($latestLogins.Count)"
+
+
+# ============================================================
+# STEP 7 - Calculate pool usage
+# ============================================================
+
+Write-Host ""
+Write-Host "Calculating desktop pool usage..."
+
+$poolUsage = @{}
+
+$userGroups = $poolEvents | Group-Object Domain, Username
+
+foreach ($userGroup in $userGroups) {
+
+    $firstEvent = $userGroup.Group[0]
+
+    $userKey = "$($firstEvent.Domain)\$($firstEvent.Username)".ToUpperInvariant()
+
+    # Count all new desktop sessions
+    $totalPoolLogins = $userGroup.Count
+
+    # Group by normalized desktop pool
+    $poolGroups = @(
+        $userGroup.Group |
+            Group-Object DesktopPool |
+            Sort-Object -Property `
+                @{Expression = { $_.Count }; Descending = $true},
+                @{Expression = { $_.Name }; Descending = $false}
+    )
+
+    $mostUsedPool = ""
+    $mostUsedPoolLogins = 0
+
+    if ($poolGroups.Count -gt 0) {
+
+        $mostUsedPool = $poolGroups[0].Name
+        $mostUsedPoolLogins = $poolGroups[0].Count
+
+    }
+
+    $poolUsage[$userKey] = [PSCustomObject]@{
+        TotalPoolLogins    = $totalPoolLogins
+        MostUsedPool       = $mostUsedPool
+        MostUsedPoolLogins = $mostUsedPoolLogins
+    }
+
+}
+
+
+# ============================================================
+# STEP 8 - Build final report
+# ============================================================
+
+Write-Host ""
+Write-Host "Building final report..."
+
+$report = @(
+    foreach ($user in $latestLogins) {
+
+        $userKey = "$($user.Domain)\$($user.Username)".ToUpperInvariant()
+
+        $totalPoolLogins = 0
+        $mostUsedPool = ""
+        $mostUsedPoolLogins = 0
+
+        if ($poolUsage.ContainsKey($userKey)) {
+
+            $usage = $poolUsage[$userKey]
+
+            $totalPoolLogins = $usage.TotalPoolLogins
+            $mostUsedPool = $usage.MostUsedPool
+            $mostUsedPoolLogins = $usage.MostUsedPoolLogins
+
+        }
+
+        [PSCustomObject]@{
+            Domain             = $user.Domain
+            Username           = $user.Username
+            LastLogin          = $user.LoginDateTime.ToString(
+                "MM/dd/yyyy hh:mm:ss tt"
+            )
+            TotalPoolLogins    = $totalPoolLogins
+            MostUsedPool       = $mostUsedPool
+            MostUsedPoolLogins = $mostUsedPoolLogins
+            EventMessage       = $user.EventMessage
+        }
+
+    }
+)
+
+
+# ============================================================
+# STEP 9 - Export CSV
+# ============================================================
+
+# Exclude users with zero desktop pool logins
+$report = @(
+    $report | Where-Object {
+        $_.TotalPoolLogins -gt 0
+    }
+)
+
+Write-Host "Users with at least one desktop login: $($report.Count)" `
+    -ForegroundColor Green
+
+if ($report.Count -gt 0) {
+
+    $report |
+        Sort-Object Domain, Username |
+        Export-Csv `
+            -Path $outputFile `
+            -NoTypeInformation `
+            -Encoding UTF8
+
+    Write-Host ""
+    Write-Host "Report completed successfully!" -ForegroundColor Green
+
+    Write-Host "Unique users: $($report.Count)"
+    Write-Host "CSV saved to: $outputFile"
+
+    Write-Host ""
+    Write-Host "Results:" -ForegroundColor Cyan
+
+    $report |
+        Sort-Object Domain, Username |
+        Format-Table Domain,
+                     Username,
+                     LastLogin,
+                     TotalPoolLogins,
+                     MostUsedPool,
+                     MostUsedPoolLogins -AutoSize
+
+}
+else {
+
+    Write-Warning "No matching login events were found."
+
+}
